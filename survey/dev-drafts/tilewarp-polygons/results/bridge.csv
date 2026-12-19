@@ -1,0 +1,15 @@
+"measure","value"
+"ring vertices after clip",12
+"edges shared at the exact rung",0
+"edges shared after splitting T-junctions",2
+"shared edges run once each way",1
+"warped ring valid",0
+"earcut triangles",126
+"earcut triangles over the gap",6
+"earcut area outside the truth (unit^2)",1118096.4
+"cdtr triangles (with frame)",1524
+"cdtr triangles inside (winding != 0)",583
+"cdtr triangles flipped by the warp",0
+"cdtr area outside the truth (unit^2)",1300.5
+"cdtr area missing from the truth (unit^2)",1461.9
+"truth area (unit^2)",7835891.7

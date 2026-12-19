@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reprojecting vector tile polygons without breaking them
+(draft)</title>
+<meta name="description" content="Development draft: the bridge and near-miss cases from tilewarp's MVT reprojection write-up, read with wkpool, cdtr, geos and s2: shared edges, triangulating before warping, and snap rounding.">
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f6f5f2;
+  --surface-1: #fcfcfb;
+  --border: #e3e1db;
+  --grid: #ebe9e4;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #7a7974;
+  --link: #2a78d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --surface-0: #121211;
+    --surface-1: #1a1a19;
+    --border: #2f2f2c;
+    --grid: #282826;
+    --text-primary: #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted: #8f8e86;
+    --link: #3987e5;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #121211;
+  --surface-1: #1a1a19;
+  --border: #2f2f2c;
+  --grid: #282826;
+  --text-primary: #ffffff;
+  --text-secondary: #c3c2b7;
+  --text-muted: #8f8e86;
+  --link: #3987e5;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--surface-0); color: var(--text-primary);
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 32px 16px 64px; }
+h1 { font-size: 28px; margin: 0 0 12px; letter-spacing: -0.01em; }
+h2 { font-size: 19px; margin: 40px 0 8px; }
+p, li { max-width: 760px; }
+.muted { color: var(--text-muted); font-size: 13px; }
+code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+h1 code, h2 code, h3 code, h4 code { font-size: 0.9em; }
+a { color: var(--link); }
+.tablewrap { overflow-x: auto; margin: 12px 0; background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 10px; }
+table { border-collapse: collapse; font-size: 13px; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px;
+  border-bottom: 1px solid var(--grid); line-height: 1.45; }
+th:first-child, td:first-child { min-width: 12em; }
+tr:last-child td { border-bottom: none; }
+th { color: var(--text-secondary); font-weight: 600; background: var(--surface-0);
+  border-bottom: 1px solid var(--border); }
+td code { font-size: 12px; color: var(--text-secondary); }
+td small { color: var(--text-muted); font-size: 12px; }
+td:first-child a { text-decoration: none; }
+td:first-child a:hover { text-decoration: underline; }
+td:first-child strong { font-size: 14px; }
+img { max-width: 100%; height: auto; }
+</style>
+</head>
+<body>
+<main>
+<p class="muted"><a href="../../">trianglewins</a> / dev draft</p>
+<h1
+id="reprojecting-vector-tile-polygons-without-breaking-them">Reprojecting
+vector tile polygons without breaking them</h1>
+<p><em>Development draft, 19 December 2026.</em></p>
+<p>Hiroaki Yutani's <a
+href="https://monowakari.com/blog/broken-polygons-mvt/">How Not to Break
+Polygons When Reprojecting MVT</a> describes building <a
+href="https://github.com/yutannihilation/tilewarp">tilewarp</a>, a
+MapLibre GL JS plugin that warps Web Mercator vector tiles into any CRS
+in the browser, for MapLibre's new custom CRS support. Reprojected
+polygons grew triangles that were never in the data. He traced them to
+two causes:</p>
+<ol type="1">
+<li><strong>Bridges.</strong> Clipping the tile buffers
+Sutherland-Hodgman style leaves pieces of one polygon joined by
+zero-width edges along the clip line. Once warped, a bridge becomes a
+self-intersection, and earcut paints a triangle across the gap.</li>
+<li><strong>Rounding.</strong> MVT coordinates are integers. Rings that
+touch, or nearly touch, can cross after the warped coordinates are
+rounded back to the grid.</li>
+</ol>
+<p>His fixes are to split clipped rings along each clip edge so no
+bridge is made, to insert a vertex wherever one ring touches another's
+edge, and to round to an 8192 grid rather than 4096.</p>
+<p>This page reads those cases from the mesh side, with wkpool, cdtr,
+decido, geos and s2, and asks where bigcurve and GeographicLib fit. The
+script and results are in <a
+href="https://github.com/mdsumner/trianglewins/tree/main/survey/dev-drafts/tilewarp-polygons">survey/dev-drafts/tilewarp-polygons/</a>.
+Nothing here has been proposed to tilewarp.</p>
+<p>The short version:</p>
+<ul>
+<li><strong>Both of his fixes store a shared boundary once.</strong> A
+bridge is one edge run twice, once each way. A touch is a vertex lying
+inside another edge. This is vertex and edge identity, the subject of
+wkpool, at the rung where edges are split at the vertices lying on
+them.</li>
+<li><strong>Triangulate before warping, not after.</strong> A
+constrained triangulation of the clipped tile in source units, labelled
+by winding number, can be warped vertex by vertex. No triangle reaches
+further than it did in Mercator, so no triangle can cross a gap. On the
+bridge case, earcut after the warp puts 6 triangles over the gaps, and
+cdtr before it puts none.</li>
+<li><strong>Doubling the grid halves the rounding failures; snap
+rounding removes them.</strong> In 3000 near-miss trials, rounding
+breaks 9.7% of polygons at 4096 and 6.2% at 8192. GEOS snap rounding
+breaks none.</li>
+<li><strong>About 3% break before any rounding.</strong> Densifying to a
+1-unit tolerance moves an edge by up to a unit, past a feature closer
+than that. A larger grid doesn't help with this part. A quality mesh
+does.</li>
+<li><strong>Geodesics are the wrong edges here.</strong> An MVT edge is
+straight in Mercator. Reading it as a great circle would move it 12
+output units on a z8 tile at 70N. tilewarp is right to densify against
+Mercator. s2 helps here through snap rounding, not through great
+circles.</li>
+</ul>
+<h2 id="what-tilewarp-already-does">What tilewarp already does</h2>
+<p>Reading <code>@yutannihilation/tilewarp</code> 0.0.1-rc.2
+(<code>dist/vector.js</code>, <code>dist/mvt/clip.js</code>,
+<code>dist/mvt/clean.js</code>) shows more than the write-up says, so
+this is the baseline:</p>
+<ul>
+<li><strong>Adaptive densification in output units.</strong> A segment
+is split at its midpoint while the warped midpoint strays more than 1
+output unit from the warped chord, to a depth of 8. A sample grid over
+each source tile gives the longest chord that needs no test. This is the
+rule bigcurve and d3-geo use, applied to edges that are straight in
+Mercator.</li>
+<li><strong>A clip that makes no bridges.</strong> Rings are cut at each
+clip edge, and the pieces are joined along the edge only where the edge
+runs through the polygon.</li>
+<li><strong><code>insertTouches()</code>.</strong> Before warping, any
+vertex lying inside an edge of the same polygon is inserted into that
+edge, "so a touch becomes a shared vertex that rounding moves alike".
+The check is exact for integer coordinates.</li>
+<li><strong>An 8192 output grid</strong>, which halves how far rounding
+moves a vertex.</li>
+</ul>
+<h2 id="a-bridge-is-a-shared-edge">A bridge is a shared edge</h2>
+<p>The test shape is a comb whose spine lies past the right edge of tile
+z4/4/3, over Baffin Island. Clipping it Sutherland-Hodgman style at x =
+4096 leaves one ring of 12 vertices. It runs up the clip line from y =
+300 to 3800, then back down it twice, between the teeth.</p>
+<p><img src="bridge.png"
+alt="Left: the clipped ring in source tile units, with the two stretches of the clip line that the ring runs twice shown in orange. Middle: the ring densified, warped to EPSG:3413 and cut by earcut; six triangles (orange) lie over the gaps between the teeth. Right: the same tile triangulated by cdtr in source units, labelled by winding number and then warped; no triangle flips and the gaps hold no filled triangle." /></p>
+<p>At wkpool's exact rung no vertex is repeated, so
+<code>find_shared_edges()</code> finds nothing. The doubled stretches
+aren't the same segments: the long edge from 300 to 3800 passes
+<em>through</em> the vertices at 1000, 1700, 2400 and 3100. Split each
+edge at the pool vertices lying inside it, which is tilewarp's
+<code>insertTouches()</code> in general form and exact on integers. Then
+wkpool finds two shared edges, each run once in each direction. Their
+winding contributions cancel, and dropping them leaves the three teeth.
+That's the noded rung of the vertex identity ladder. wkpool doesn't have
+it yet. The draft's <code>split_tjunctions()</code> is 15 lines of
+R.</p>
+<p>Warped and densified at tilewarp's tolerance, the bridged ring
+self-intersects. decido's earcut (a port of the earcut MapLibre uses)
+gives 126 triangles, and 6 of them lie over the gaps: 1.1 million square
+units outside the true teeth. That's the "water painted over land" of
+the write-up.</p>
+<p>Triangulated first, the bridge is harmless. cdtr gets the ring's
+segments plus a frame (owner 0) and resolves the overlapping stretches
+itself. <code>edge_sources = TRUE</code> records which input segment
+covers each edge, and in which direction. <code>cdt_winding()</code>
+walks the mesh from the frame and gives each triangle its winding
+number, with no point-in-polygon test. The bridge triangles come out at
+0. That's the nonzero labelling of mesh spec v0.2. cdtr's
+<code>depth</code> isn't the same thing: it counts a doubled boundary
+twice.</p>
+<p>The mesh is refined in source units (<code>min_angle = 20</code>,
+<code>max_area = 20000</code>) and then each vertex is warped. No
+triangle flips. The filled area differs from the truth by about 2,800
+square units in 7.8 million, which is chord-tolerance level.</p>
+<table>
+<thead>
+<tr class="header">
+<th>measure</th>
+<th>value</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>edges shared at the exact rung</td>
+<td>0</td>
+</tr>
+<tr class="even">
+<td>edges shared after splitting T-junctions</td>
+<td>2, each run once each way</td>
+</tr>
+<tr class="odd">
+<td>warped ring valid</td>
+<td>no</td>
+</tr>
+<tr class="even">
+<td>earcut triangles over the gaps</td>
+<td>6 of 126</td>
+</tr>
+<tr class="odd">
+<td>cdtr triangles flipped by the warp</td>
+<td>0</td>
+</tr>
+<tr class="even">
+<td>cdtr area outside / missing from the truth</td>
+<td>1,300 / 1,462 unit^2 of 7.8 million</td>
+</tr>
+</tbody>
+</table>
+<h2 id="near-misses-and-rounding">Near misses and rounding</h2>
+<p>The near-miss test puts a hole vertex 0.02 to 1.5 source units from a
+slanted exterior edge, at a random place and angle in the tile, 3000
+times. Each polygon is densified and warped at tilewarp's tolerance,
+then rounded to the 4096-equivalent grid and to 8192.</p>
+<p><img src="near-miss.png"
+alt="Share of 3000 trials broken by each route. Densified rings cross before any rounding in about 3% of trials. Rounded, 9.7% cross at 4096 and 6.2% at 8192. Snap rounding with GEOS breaks none. A quality cdtr mesh in source units has no inverted triangle after the warp, and 0.2% / 0.1% of trials have one after rounding." /></p>
+<table>
+<thead>
+<tr class="header">
+<th>route</th>
+<th>4096</th>
+<th>8192</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>densified ring, before rounding</td>
+<td>3.3% crossing</td>
+<td>2.8%</td>
+</tr>
+<tr class="even">
+<td>densified ring, rounded (as tilewarp)</td>
+<td>9.7%</td>
+<td>6.2%</td>
+</tr>
+<tr class="odd">
+<td>densified ring, noded and snap-rounded (GEOS)</td>
+<td>0%</td>
+<td>0%</td>
+</tr>
+<tr class="even">
+<td>quality cdtr mesh (min angle 30), warped</td>
+<td>0% inverted</td>
+<td>0%</td>
+</tr>
+<tr class="odd">
+<td>quality cdtr mesh, warped and rounded</td>
+<td>0.2%</td>
+<td>0.1%</td>
+</tr>
+</tbody>
+</table>
+<p>Three things show up.</p>
+<p><strong>Rounding alone can't be fixed by a finer grid.</strong> Any
+grid has features closer than half a unit. Snap rounding is the fix with
+a guarantee. Any segment passing through a grid cell that holds a vertex
+(a hot pixel) gets that vertex too, so rounding adds vertices rather
+than letting edges cross. GEOS does it as a fixed-precision overlay
+(<code>geos_set_precision()</code> in R,
+<code>shapely.set_precision()</code> in Python), CGAL has
+<code>Snap_rounding_2</code>, and s2's S2Builder does it on the sphere
+with its snap functions (in R, <code>s2_rebuild()</code> with
+<code>s2_options(snap = s2_snap_precision(...))</code>). The output may
+have features merged together, but none crossing. In R, sf's
+fixed-precision overlays failed with topology errors on these cases in
+our runs, so the draft uses the geos package.</p>
+<p><strong>Some polygons break before rounding.</strong> A densified
+chord sits up to the tolerance (1 output unit) off the true warped edge.
+A hole vertex closer than that, warped exactly, can land on the wrong
+side. This is 3% of these trials at 4096 and still 2.8% at 8192, so the
+grid isn't the lever. The quality mesh avoids it. Refinement to a 30
+degree minimum angle shrinks triangles to the local feature size near
+the close pair, so the warp is close to affine across each of them. No
+triangle inverts in any trial.</p>
+<p><strong>In a mesh, rounding damage is local and visible.</strong>
+After rounding, many small triangles collapse to zero area (half the
+trials at 4096 have at least one). For a fill that's harmless. Inverted
+triangles are rare and no bigger than one sub-unit triangle. Every one
+is detectable by an orientation test, so a snap rounding pass knows
+where to work.</p>
+<h2 id="where-s2-geographiclib-and-bigcurve-fit">Where s2, GeographicLib
+and bigcurve fit</h2>
+<p>An MVT edge is straight in Web Mercator. That's how tiles are cut and
+simplified, so the reference for densification is the Mercator chord,
+and tilewarp uses it. A horizontal tile edge is a parallel. s2 joins the
+same two ends with a great circle. Here's how far the two part at
+70N:</p>
+<table>
+<thead>
+<tr class="header">
+<th>zoom</th>
+<th>edge (km)</th>
+<th>great circle to parallel (m)</th>
+<th>in 4096 units</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>4</td>
+<td>851</td>
+<td>39,432</td>
+<td>189</td>
+</tr>
+<tr class="even">
+<td>6</td>
+<td>214</td>
+<td>2,467</td>
+<td>47</td>
+</tr>
+<tr class="odd">
+<td>8</td>
+<td>53.5</td>
+<td>154</td>
+<td>11.8</td>
+</tr>
+<tr class="even">
+<td>10</td>
+<td>13.4</td>
+<td>9.6</td>
+<td>2.9</td>
+</tr>
+<tr class="odd">
+<td>12</td>
+<td>3.3</td>
+<td>0.6</td>
+<td>0.7</td>
+</tr>
+</tbody>
+</table>
+<p>An earlier Python check of the same edges with GeographicLib's
+ellipsoidal geodesics (through pyproj) agreed to within 1%. So treating
+tile edges as geodesics, the way bigcurve's great-circle densify, s2 or
+<code>bigcurve::densify(ellipsoid = TRUE)</code> would, moves them by
+many output units until about z12. These tools aren't the fix for this
+problem.</p>
+<p>They matter in three other places:</p>
+<ul>
+<li><strong>Snap rounding.</strong> S2Builder is the most complete
+snap-rounding implementation in the family. If tile building ever moves
+to longitude and latitude, it does the job on the sphere.</li>
+<li><strong>Building tiles in the target CRS from source data</strong>,
+rather than warping Mercator tiles. Then edges have their own meaning,
+often geodesic, and the densify reference has to come from the data.
+That's bigcurve's job.</li>
+<li><strong>Error budgets in ground units.</strong> The 1-unit tolerance
+is 13 m on a z8 tile at 70N and 0.8 m at z12. GeographicLib turns either
+into a distance on the ellipsoid.</li>
+</ul>
+<h2 id="what-this-suggests">What this suggests</h2>
+<ul>
+<li><strong>For tilewarp,</strong> two steps would keep the current
+pipeline: snap rounding instead of plain <code>Math.round</code>, and a
+densify tolerance tied to the closest feature, or a quality mesh. Bigger
+is triangulating in source units and warping the mesh, which needs an
+output that can carry triangles. MapLibre Tiles can carry a
+pre-tessellated mesh (the Java and Rust MLT encoders can write one).
+MapLibre GL JS 6.23 still runs earcut on MLT fills, since its MLT
+adapter loads rings only. A benchmark fixture compares "pre-baked
+triangle mesh" tiles with untessellated ones, so this may be
+coming.</li>
+<li><strong>For wkpool,</strong> a noded rung: split segments at pool
+vertices lying inside them, exact for integer and other exactly
+representable coordinates. <code>find_shared_edges()</code> within one
+feature would then report bridges, and the same step serves the
+T-junctions in <a href="../../boundaries/">Drawing each boundary
+once</a>.</li>
+<li><strong>For cdtr and the mesh spec,</strong> nothing new.
+<code>edge_sources</code> and <code>cdt_winding()</code> already handle
+the bridge. The draft is a worked case for the v0.2 labelling
+annex.</li>
+<li><strong>Not checked yet:</strong> pieces of one feature from
+neighbouring source tiles meet along the source tile seam with cut
+points computed separately in each. In a shared-edge model they'd be one
+edge. That's the next case to try, with real tiles.</li>
+</ul>
+<h2 id="method">Method</h2>
+<p>Everything runs from one R script, <code>tilewarp.R</code>, in about
+two minutes. Source coordinates are tile units of Web Mercator tile
+z4/4/3. They're projected to EPSG:3413 with
+<code>sf::sf_project()</code> (PROJ 9.9.0) and scaled so one output unit
+is about one source unit at 4096. The densify rule copies tilewarp's: 1
+output unit, depth 8. The truth for the bridge case is each tooth
+clipped by GEOS, densified and warped on its own. Packages: wkpool 0.5.0
+and cdtr from GitHub main, decido, sf 1.1 on GEOS 3.14.1, geos from
+GitHub on its bundled GEOS, and s2. Versions are in
+<code>results/session.txt</code>.</p>
+</main>
+<script>
+document.querySelectorAll("table").forEach(function (t) {
+  var w = document.createElement("div");
+  w.className = "tablewrap";
+  t.parentNode.insertBefore(w, t);
+  w.appendChild(t);
+});
+</script>
+</body>
+</html>

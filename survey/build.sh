@@ -82,6 +82,10 @@ render dev-drafts/geoarrow-triangles-st.md dev-drafts/geoarrow-triangles-st \
   "What geoarrow.triangles needs for ST_* (draft)" "dev draft" \
   "Development draft: a plan for geoarrow.triangles with ST_* support: a row as a feature, metadata promises, cached tables, kernels, joins across meshes and steps on our side first." \
   ../../
+render dev-drafts/tilewarp-polygons.md dev-drafts/tilewarp-polygons \
+  "Reprojecting vector tile polygons without breaking them (draft)" "dev draft" \
+  "Development draft: the bridge and near-miss cases from tilewarp's MVT reprojection write-up, read with wkpool, cdtr, geos and s2: shared edges, triangulating before warping, and snap rounding." \
+  ../../
 redirect choose ../start/#which-package
 redirect dimension ../notes/#dimension
 redirect interpolation ../notes/#interpolation
